@@ -52,7 +52,8 @@ pub struct Config {
 
 #[derive(Default)]
 struct State {
-    opened: bool,
+    pins_set: bool,
+    protocol: u32,
     connected: bool,
     filters: u32,
     loopback: bool,
@@ -64,7 +65,13 @@ struct State {
     data: [u8; 12],
 }
 
-static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
+#[derive(Default)]
+struct Board {
+    opened: bool,
+    extended: bool,
+    channels: [State; 2],
+}
+static STATE: std::sync::LazyLock<Mutex<Board>> = std::sync::LazyLock::new(Default::default);
 
 #[cfg(v5)]
 #[no_mangle]
@@ -85,13 +92,18 @@ pub unsafe extern "system" fn PassThruOpen(name: *const c_char, id: *mut u32) ->
     let mut s = STATE.lock().unwrap();
     if s.opened
         || if cfg!(v5) {
-            name.is_null() || CStr::from_ptr(name).to_bytes() != b"J2534-1:Bench:1"
+            name.is_null()
+                || !matches!(
+                    CStr::from_ptr(name).to_bytes(),
+                    b"J2534-1:Bench:1" | b"J2534-2:Bench:1"
+                )
         } else {
             !name.is_null()
         }
     {
         return 7;
     }
+    s.extended = !name.is_null() && CStr::from_ptr(name).to_bytes() == b"J2534-2:Bench:1";
     *id = 42;
     s.opened = true;
     0
@@ -106,18 +118,31 @@ pub unsafe extern "system" fn PassThruConnect(
     channel: *mut u32,
 ) -> i32 {
     let mut s = STATE.lock().unwrap();
-    if !s.opened || device != 42 || protocol != 5 || flags != 0x800 {
+    if !s.opened || device != 42 || flags != 0x800 {
         return 7;
     }
     #[cfg(v5)]
-    if r.connector != 1 || r.count != 2 || *r.pins != 6 || *r.pins.add(1) != 14 {
-        return 7;
+    let index = match (protocol, r.connector, r.count, *r.pins, *r.pins.add(1)) {
+        (5, 1, 2, 6, 14) => 0,
+        (5, 1, 2, 3, 11) if s.extended => 1,
+        _ => return 7,
+    };
+    #[cfg(not(v5))]
+    let index = match protocol {
+        5 => 0,
+        0x8004 => 1,
+        _ => return 7,
+    };
+    let s = &mut s.channels[index];
+    if s.connected {
+        return 0x14;
     }
+    s.protocol = protocol;
     if rate != 500000 {
         return 0x19;
     }
     s.connected = true;
-    *channel = 77;
+    *channel = 77 + index as u32;
     0
 }
 
@@ -128,11 +153,23 @@ pub unsafe extern "system" fn PassThruIoctl(
     input: *const Config,
     output: *mut u8,
 ) -> i32 {
-    let mut s = STATE.lock().unwrap();
-    if ch != 77 || !s.connected || !output.is_null() {
+    let mut board = STATE.lock().unwrap();
+    let Some(s) = board.channels.get_mut(ch.wrapping_sub(77) as usize) else {
+        return 7;
+    };
+    if !s.connected || !output.is_null() {
         return 7;
     }
     match op {
+        2 if !cfg!(v5)
+            && ch == 78
+            && !input.is_null()
+            && (*input).count == 1
+            && *(*input).params == 0x8001
+            && *(*input).params.add(1) == 0x030b =>
+        {
+            s.pins_set = true
+        }
         2 if !cfg!(v5)
             && !input.is_null()
             && (*input).count == 1
@@ -156,16 +193,19 @@ pub unsafe extern "system" fn PassThruStartMsgFilter(
     #[cfg(not(v5))] flow: *mut Message,
     id: *mut u32,
 ) -> i32 {
-    let mut s = STATE.lock().unwrap();
+    let mut board = STATE.lock().unwrap();
+    let Some(s) = board.channels.get_mut(ch.wrapping_sub(77) as usize) else {
+        return 7;
+    };
     #[cfg(not(v5))]
-    if !flow.is_null() || !s.loopback {
+    if !flow.is_null() || !s.loopback || (ch == 78 && !s.pins_set) {
         return 7;
     }
-    if ch != 77 || !s.connected || kind != 1 {
+    if !s.connected || kind != 1 {
         return 7;
     }
     for m in [&mut *mask, &mut *pattern] {
-        if m.protocol != 5
+        if m.protocol != s.protocol
             || m.flags != s.filters * 256
             || m.length != 4
             || m.buffer().cast::<u32>().read_unaligned() != 0
@@ -186,13 +226,15 @@ pub unsafe extern "system" fn submit(
     count: *mut u32,
     #[cfg(not(v5))] timeout: u32,
 ) -> i32 {
-    let mut s = STATE.lock().unwrap();
+    let mut board = STATE.lock().unwrap();
+    let Some(s) = board.channels.get_mut(ch.wrapping_sub(77) as usize) else {
+        return 7;
+    };
     let m = &mut *msg;
     if s.filters != 2
-        || ch != 77
         || *count != 1
         || s.stage != 0
-        || m.protocol != 5
+        || m.protocol != s.protocol
         || !(4..=12).contains(&{ m.length })
     {
         return 7;
@@ -211,6 +253,9 @@ pub unsafe extern "system" fn submit(
     s.len = m.length;
     s.flags = m.flags;
     ptr::copy_nonoverlapping(m.buffer(), s.data.as_mut_ptr(), m.length as usize);
+    if s.len > 4 && s.data[4] == 0xfd {
+        return 8; // ERR_DEVICE_NOT_CONNECTED
+    }
     if s.data[..4] != [0, 0, 7, 0xe0] && s.data[..4] != [0x18, 0xda, 0x10, 0xf9] {
         return 7;
     }
@@ -225,8 +270,11 @@ pub unsafe extern "system" fn PassThruReadMsgs(
     count: *mut u32,
     timeout: u32,
 ) -> i32 {
-    let mut s = STATE.lock().unwrap();
-    if ch != 77 || !s.connected || *count != 1 || timeout != 0 {
+    let mut board = STATE.lock().unwrap();
+    let Some(s) = board.channels.get_mut(ch.wrapping_sub(77) as usize) else {
+        return 7;
+    };
+    if !s.connected || *count != 1 || timeout != 0 {
         return 7;
     }
     let m = &mut *msg;
@@ -234,7 +282,7 @@ pub unsafe extern "system" fn PassThruReadMsgs(
     if m.capacity < 12 || m.data.is_null() {
         return 7;
     }
-    m.protocol = 5;
+    m.protocol = s.protocol;
     m.length = s.len;
     m.status = s.flags;
     let data = m.buffer();
@@ -281,19 +329,22 @@ pub unsafe extern "system" fn PassThruReadMsgs(
 }
 #[no_mangle]
 pub extern "system" fn PassThruDisconnect(ch: u32) -> i32 {
-    let mut s = STATE.lock().unwrap();
-    if ch != 77 || !s.connected {
+    let mut board = STATE.lock().unwrap();
+    let Some(s) = board.channels.get_mut(ch.wrapping_sub(77) as usize) else {
+        return 7;
+    };
+    if !s.connected {
         return 7;
     }
-    s.connected = false;
+    *s = State::default();
     0
 }
 #[no_mangle]
 pub extern "system" fn PassThruClose(id: u32) -> i32 {
     let mut s = STATE.lock().unwrap();
-    if id != 42 || !s.opened || s.connected {
+    if id != 42 || !s.opened || s.channels.iter().any(|c| c.connected) {
         return 7;
     }
-    *s = State::default();
+    *s = Board::default();
     0
 }

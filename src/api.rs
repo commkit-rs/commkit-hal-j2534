@@ -1,10 +1,11 @@
 //! The two DLL revisions share export names but not their ABI. Windows
 //! unsigned long is 32 bits, including in 64-bit vendor extensions.
-use crate::{CanDevice, Driver, Version};
+use crate::{CanChannel, CanDevice, Driver, Version};
 use commkit_link_can::{CanError, CanFrame, CanId};
 use libloading::os::windows::{
     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     ffi::{CString, c_void},
@@ -14,6 +15,8 @@ use std::{
 };
 
 const CAN: u32 = 5;
+const CAN_PS: u32 = 0x8004;
+const J1962_PINS: u32 = 0x8001;
 const BOTH: u32 = 0x800;
 const EXTENDED: u32 = 0x100;
 const PASS_FILTER: u32 = 1;
@@ -47,9 +50,9 @@ struct Msg4 {
     data: [u8; 4128],
 }
 impl Msg4 {
-    fn new(tx: u32, data: &[u8]) -> Self {
+    fn new(protocol: u32, tx: u32, data: &[u8]) -> Self {
         let mut m = Self {
-            protocol: CAN,
+            protocol,
             rx: 0,
             tx,
             time: 0,
@@ -154,7 +157,7 @@ fn provider_gate(open: Open) -> Arc<Mutex<()>> {
     gate
 }
 
-type StartResult<T> = std::result::Result<T, (CanError, String)>;
+pub(crate) type StartResult<T> = std::result::Result<T, (CanError, String)>;
 
 fn setup(operation: &str, code: i32) -> StartResult<()> {
     check(code).map_err(|e| (e, format!("PassThru{operation} returned {code:#x} ({e:?})")))
@@ -267,37 +270,83 @@ impl Api {
         Ok(devices)
     }
 
-    pub fn start(self, device: &CanDevice, rate: u32) -> StartResult<Session> {
+    pub fn open_device(self, device: &CanDevice, extended: bool) -> StartResult<Connection> {
+        let prefix = if extended { "J2534-2:" } else { "J2534-1:" };
         let name = device
             .device_name
             .as_ref()
-            .map(|n| CString::new(format!("J2534-1:{n}")))
+            .map(|n| CString::new(format!("{prefix}{n}")))
             .transpose()
             .map_err(|_| (CanError::InvalidFormat, "Invalid device name".to_owned()))?;
-        // Declare the session first so the guard is released before error cleanup.
-        let mut session = Session {
-            api: self,
-            device: None,
-            channel: None,
-        };
-        let guard = session.api.gate.lock().unwrap();
+        let guard = self.gate.lock().unwrap();
         let mut id = 0;
         // SAFETY: the name stays live through Open. 04.04 uses a null default.
         setup("Open", unsafe {
-            (session.api.open)(
+            (self.open)(
                 name.as_ref()
                     .map_or(std::ptr::null(), |n| n.as_ptr().cast()),
                 &mut id,
             )
         })?;
-        session.device = Some(id);
+        drop(guard);
+        Ok(Connection {
+            api: self,
+            id,
+            offline: AtomicBool::new(false),
+        })
+    }
+}
+
+pub(crate) struct Connection {
+    api: Api,
+    id: u32,
+    offline: AtomicBool,
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _guard = self.api.gate.lock().unwrap();
+        // SAFETY: the last channel has released this handle.
+        unsafe {
+            (self.api.close)(self.id);
+        }
+    }
+}
+impl Connection {
+    pub fn offline(&self) -> bool {
+        self.offline.load(Ordering::Acquire)
+    }
+    fn status(&self, code: i32) -> Result<()> {
+        // Disconnected device or invalid device handle affects every sibling.
+        if matches!(code, 8 | 0x1a | 0x1b) {
+            self.offline.store(true, Ordering::Release);
+        }
+        check(code)
+    }
+    pub fn connect(self: &Arc<Self>, port: CanChannel, rate: u32) -> StartResult<Session> {
+        let protocol =
+            if matches!(self.api.calls, Calls::V4 { .. }) && port == CanChannel::Pins3And11 {
+                CAN_PS
+            } else {
+                CAN
+            };
+        let mut session = Session {
+            connection: self.clone(),
+            channel: None,
+            protocol,
+        };
+        let guard = self.api.gate.lock().unwrap();
+        let id = self.id;
         let mut channel = 0;
-        let mut pins = [6u32, 14];
+        let mut pins = if port == CanChannel::Standard {
+            [6u32, 14]
+        } else {
+            [3, 11]
+        };
         // SAFETY: the selected function pointer fixes the ABI. 05.00 passes
         // RESOURCE_STRUCT by value, with both J1962 pins valid through Connect.
         let code = unsafe {
-            match session.api.calls {
-                Calls::V4 { connect, .. } => connect(id, CAN, BOTH, rate, &mut channel),
+            match self.api.calls {
+                Calls::V4 { connect, .. } => connect(id, protocol, BOTH, rate, &mut channel),
                 Calls::V5 { connect, .. } => connect(
                     id,
                     CAN,
@@ -328,32 +377,38 @@ pub(crate) enum Event {
 }
 
 pub(crate) struct Session {
-    api: Api,
-    device: Option<u32>,
+    connection: Arc<Connection>,
+    protocol: u32,
     channel: Option<u32>,
 }
 
 impl Session {
+    fn set_config(&self, channel: u32, param: u32, value: u32, operation: &str) -> StartResult<()> {
+        let mut item = [param, value];
+        let mut list = ConfigList {
+            count: 1,
+            entries: &mut item,
+        };
+        // SAFETY: both list and item are live through the DLL call.
+        setup(operation, unsafe {
+            (self.connection.api.ioctl)(channel, SET_CONFIG, (&raw mut list).cast(), null_mut())
+        })
+    }
     fn configure(&self, channel: u32) -> StartResult<()> {
-        if matches!(self.api.calls, Calls::V4 { .. }) {
-            let mut item = [LOOPBACK, 1];
-            let mut list = ConfigList {
-                count: 1,
-                entries: &mut item,
-            };
-            // SAFETY: list and the parameter/value pair are live until return.
-            setup("Ioctl(LOOPBACK)", unsafe {
-                (self.api.ioctl)(channel, SET_CONFIG, (&raw mut list).cast(), null_mut())
-            })?;
+        if matches!(self.connection.api.calls, Calls::V4 { .. }) {
+            if self.protocol == CAN_PS {
+                self.set_config(channel, J1962_PINS, 0x030b, "Ioctl(J1962_PINS)")?;
+            }
+            self.set_config(channel, LOOPBACK, 1, "Ioctl(LOOPBACK)")?;
         }
         // J2534 starts with all receive traffic blocked. Admit both ID widths
         // and apply commkit's replaceable subscriptions in software.
         for flags in [0, EXTENDED] {
             let mut id = 0;
-            let code = match self.api.calls {
+            let code = match self.connection.api.calls {
                 Calls::V4 { filter, .. } => {
-                    let mut mask = Msg4::new(flags, &[0; 4]);
-                    let mut pattern = Msg4::new(flags, &[0; 4]);
+                    let mut mask = Msg4::new(self.protocol, flags, &[0; 4]);
+                    let mut pattern = Msg4::new(self.protocol, flags, &[0; 4]);
                     // SAFETY: the flow-control argument is null for a PASS_FILTER.
                     unsafe {
                         filter(
@@ -386,7 +441,10 @@ impl Session {
         Ok(())
     }
     pub fn send(&self, frame: &CanFrame, handle: u32) -> Result<()> {
-        let _guard = self.api.gate.lock().unwrap();
+        let _guard = self.connection.api.gate.lock().unwrap();
+        if self.connection.offline() {
+            return Err(CanError::NotOpen);
+        }
         let channel = self.channel.ok_or(CanError::NotOpen)?;
         let flags = if frame.id.is_extended() { EXTENDED } else { 0 };
         let mut bytes = [0; 12];
@@ -396,10 +454,13 @@ impl Session {
         let mut count = 1;
         // SAFETY: submit one caller-owned message. The DLL copies its data before returning.
         let code = unsafe {
-            match self.api.calls {
-                Calls::V4 { write, .. } => {
-                    write(channel, &mut Msg4::new(flags, bytes), &mut count, 0)
-                }
+            match self.connection.api.calls {
+                Calls::V4 { write, .. } => write(
+                    channel,
+                    &mut Msg4::new(self.protocol, flags, bytes),
+                    &mut count,
+                    0,
+                ),
                 Calls::V5 { queue, .. } => {
                     queue(channel, &mut Msg5::new(flags, handle, bytes), &mut count)
                 }
@@ -408,20 +469,23 @@ impl Session {
         if code == BUFFER_FULL && count != 0 {
             return Err(CanError::TransmitFailed);
         }
-        check(code)?;
+        self.connection.status(code)?;
         if count != 1 {
             return Err(CanError::TransmitFailed);
         }
         Ok(())
     }
     pub fn read(&self) -> Result<Option<Event>> {
-        let _guard = self.api.gate.lock().unwrap();
+        let _guard = self.connection.api.gate.lock().unwrap();
+        if self.connection.offline() {
+            return Err(CanError::NotOpen);
+        }
         let channel = self.channel.ok_or(CanError::NotOpen)?;
         let mut count = 1;
         let mut bytes = [0; 12];
-        let (code, protocol, status, handle, len) = match self.api.calls {
+        let (code, protocol, status, handle, len) = match self.connection.api.calls {
             Calls::V4 { read, .. } => {
-                let mut m = Msg4::new(0, &[]);
+                let mut m = Msg4::new(self.protocol, 0, &[]);
                 // SAFETY: m contains the full inline receive array.
                 let code = unsafe { read(channel, &mut m, &mut count, 0) };
                 bytes.copy_from_slice(&m.data[..12]);
@@ -438,14 +502,14 @@ impl Session {
         if matches!(code, TIMEOUT | BUFFER_EMPTY) {
             return Ok(None);
         }
-        check(code)?;
+        self.connection.status(code)?;
         if count == 0 {
             return Ok(None);
         }
-        if count != 1 || protocol != CAN {
+        if count != 1 || protocol != self.protocol {
             return Err(CanError::InvalidFormat);
         }
-        if matches!(self.api.calls, Calls::V5 { .. }) {
+        if matches!(self.connection.api.calls, Calls::V5 { .. }) {
             if status & BUFFER_OVERFLOW != 0 {
                 return Err(CanError::Overrun);
             }
@@ -480,27 +544,30 @@ impl Session {
         }))
     }
     pub fn cancel(&self) -> Result<()> {
-        let _guard = self.api.gate.lock().unwrap();
+        let _guard = self.connection.api.gate.lock().unwrap();
+        if self.connection.offline() {
+            return Err(CanError::NotOpen);
+        }
         let channel = self.channel.ok_or(CanError::NotOpen)?;
         // SAFETY: queue clearing takes no input or output buffer.
-        check(unsafe { (self.api.ioctl)(channel, CLEAR_TX, null_mut(), null_mut()) })?;
-        if matches!(self.api.calls, Calls::V4 { .. }) {
+        check(unsafe { (self.connection.api.ioctl)(channel, CLEAR_TX, null_mut(), null_mut()) })?;
+        if matches!(self.connection.api.calls, Calls::V4 { .. }) {
             // 04.04 has no message handles. Discard a late loopback before reuse.
-            check(unsafe { (self.api.ioctl)(channel, CLEAR_RX, null_mut(), null_mut()) })?;
+            check(unsafe {
+                (self.connection.api.ioctl)(channel, CLEAR_RX, null_mut(), null_mut())
+            })?;
         }
         Ok(())
     }
     pub fn close(&mut self) -> Result<()> {
-        let _guard = self.api.gate.lock().unwrap();
-        // SAFETY: consume each successful channel/device ID once, in reverse order.
-        let mut result = Ok(());
+        let _guard = self.connection.api.gate.lock().unwrap();
+        // SAFETY: disconnect only this channel. Sibling channels keep the device alive.
         if let Some(channel) = self.channel.take() {
-            result = check(unsafe { (self.api.disconnect)(channel) });
+            return self
+                .connection
+                .status(unsafe { (self.connection.api.disconnect)(channel) });
         }
-        if let Some(id) = self.device.take() {
-            result = result.and(check(unsafe { (self.api.close)(id) }));
-        }
-        result
+        Ok(())
     }
 }
 impl Drop for Session {

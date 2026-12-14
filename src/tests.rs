@@ -53,6 +53,7 @@ fn fixture(version: Version) -> Driver {
         vendor: "Test".into(),
         bits: usize::BITS,
         version,
+        can_ps: true,
         can_channels: None,
     }
 }
@@ -141,6 +142,34 @@ fn exercise(version: Version) {
     link.open(&CONFIG).unwrap();
     drop(link);
     CanLink::new(d).open(&CONFIG).unwrap();
+
+    let device = Device::new(d, true);
+    let mut primary = device.can_link(CanChannel::Standard);
+    let mut secondary = device.can_link(CanChannel::Pins3And11);
+    primary.open(&CONFIG).unwrap();
+    assert_eq!(
+        secondary.open(&bad_rate),
+        Err(CanError::UnsupportedBitTiming)
+    );
+    secondary.open(&CONFIG).unwrap();
+    primary.send_tracked(&sample).unwrap();
+    let other = frame(std, &[0x56]);
+    secondary.send_tracked(&other).unwrap();
+    assert_eq!(primary.recv(), Ok(Some(sample)));
+    assert_eq!(secondary.recv(), Ok(Some(other)));
+    primary.close().unwrap();
+    assert_eq!(secondary.poll_tx(), Ok(false));
+    assert_eq!(secondary.poll_tx(), Ok(true));
+    primary.open(&CONFIG).unwrap();
+    // A lost physical handle invalidates both channels, unlike a bus error.
+    assert_eq!(primary.send(&frame(std, &[0xfd])), Err(CanError::NotOpen));
+    assert_eq!(secondary.recv(), Err(CanError::NotOpen));
+    primary.open(&CONFIG).unwrap();
+    secondary.open(&CONFIG).unwrap();
+    drop(secondary);
+    assert_eq!(primary.recv(), Ok(None));
+    drop(primary);
+    CanLink::new(d).open(&CONFIG).unwrap();
 }
 #[test]
 fn dll_0404() {
@@ -160,6 +189,7 @@ fn reject_unsupported_config_before_loading_driver() {
         vendor: "".into(),
         bits: usize::BITS,
         version: Version::V0404,
+        can_ps: true,
         can_channels: Some(1),
     };
     let d = driver.devices().unwrap().remove(0);

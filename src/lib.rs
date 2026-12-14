@@ -2,8 +2,10 @@
 #![cfg(windows)]
 
 mod api;
+mod device;
 mod link;
 mod registry;
+pub use device::{CanChannel, Device};
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +40,7 @@ pub struct Driver {
     version: Version,
     bits: u32,
     pub can_channels: Option<u32>,
+    pub can_ps: bool,
 }
 
 impl Driver {

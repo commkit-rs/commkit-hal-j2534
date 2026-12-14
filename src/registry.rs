@@ -73,7 +73,7 @@ impl Key {
         let n = buf.iter().position(|&v| v == 0)?;
         String::from_utf16(&buf[..n]).ok().filter(|s| !s.is_empty())
     }
-    fn can(&self) -> Option<u32> {
+    fn count(&self, protocol: &str) -> Option<u32> {
         let mut count = 0u32;
         let mut size = 4;
         // SAFETY: the output holds one registry DWORD.
@@ -81,7 +81,7 @@ impl Key {
             RegGetValueW(
                 self.0,
                 null(),
-                wide("CAN").as_ptr(),
+                wide(protocol).as_ptr(),
                 RRF_RT_REG_DWORD,
                 null_mut(),
                 (&raw mut count).cast(),
@@ -111,7 +111,7 @@ pub fn installed() -> io::Result<Vec<Driver>> {
                 let Some(k) = Key::open(root.0, &key, view)? else {
                     continue;
                 };
-                let can_channels = k.can();
+                let can_channels = k.count("CAN");
                 // Only 04.04 defines a per-protocol channel count in the registry.
                 if version == Version::V0404 && can_channels.unwrap_or(0) == 0 {
                     continue;
@@ -128,6 +128,7 @@ pub fn installed() -> io::Result<Vec<Driver>> {
                     bits,
                     library,
                     can_channels,
+                    can_ps: k.count("CAN_PS").unwrap_or(0) > 0,
                     name: k.string("Name").unwrap_or_else(|| key.clone()),
                     vendor: k.string("Vendor").unwrap_or_default(),
                     key,

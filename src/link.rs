@@ -1,6 +1,6 @@
 use crate::{
-    CanDevice, Version,
-    api::{Api, Event, Session},
+    CanChannel, CanDevice, Device, Version,
+    api::{Event, Session},
 };
 use commkit::{ConfigurableLink, DataLink};
 use commkit_link_can::{
@@ -20,7 +20,8 @@ enum Tx {
 
 /// One raw Classic CAN channel. DLL calls are synchronous and reads are nonblocking.
 pub struct CanLink {
-    device: CanDevice,
+    device: Device,
+    channel: CanChannel,
     session: Option<Session>,
     config: Option<CanBusConfig>,
     state: CanBusState,
@@ -34,8 +35,12 @@ pub struct CanLink {
 }
 impl CanLink {
     pub fn new(device: &CanDevice) -> Self {
+        Device::new(device, false).can_link(CanChannel::Standard)
+    }
+    pub(crate) fn from_device(device: Device, channel: CanChannel) -> Self {
         Self {
-            device: device.clone(),
+            device,
+            channel,
             session: None,
             config: None,
             state: CanBusState::Closed,
@@ -61,7 +66,13 @@ impl CanLink {
     }
     fn observe<T>(&mut self, result: Result<T>) -> Result<T> {
         match result {
-            Err(CanError::NotOpen) => self.state = CanBusState::Closed,
+            Err(CanError::NotOpen) => {
+                self.state = CanBusState::Closed;
+                self.session = None;
+                self.tx = Tx::Idle;
+                self.tracked = false;
+                self.received.clear();
+            }
             Err(CanError::BusOff) => self.state = CanBusState::BusOff,
             _ => {}
         }
@@ -96,7 +107,7 @@ impl CanLink {
                     }
                 }
                 Event::Echo(echo)
-                    if self.device.driver.version == Version::V0404
+                    if self.device.info.driver.version == Version::V0404
                         && matches!(self.tx,Tx::Pending{frame,..} if frame==echo) =>
                 {
                     self.tx = Tx::Complete(Ok(()));
@@ -197,16 +208,14 @@ impl CanDataLink for CanLink {
             self.close()?
         }
         self.load_error = None;
-        let api = Api::load(&self.device.driver).map_err(|e| {
-            self.load_error = Some(e.to_string());
-            CanError::NotOpen
-        })?;
-        self.session = Some(api.start(&self.device, config.baud_rate).map_err(
-            |(error, detail)| {
-                self.load_error = Some(detail);
-                error
-            },
-        )?);
+        self.session = Some(
+            self.device
+                .connect(self.channel, config.baud_rate)
+                .map_err(|(error, detail)| {
+                    self.load_error = Some(detail);
+                    error
+                })?,
+        );
         self.config = Some(*config);
         self.state = CanBusState::ErrorActive;
         Ok(())
