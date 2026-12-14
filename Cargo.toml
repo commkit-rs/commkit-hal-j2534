@@ -1,0 +1,19 @@
+[package]
+name = "commkit-hal-j2534"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+description = "Windows J2534 04.04 and 05.00 CAN device access and enumeration for commkit"
+repository = "https://github.com/commkit-rs/commkit-hal-j2534"
+readme = "README.md"
+
+authors = ["Nick Daria <contact@nickdaria.com>"]
+categories = ["hardware-support"]
+keywords = ["can", "j2534", "passthru", "windows"]
+
+[target.'cfg(windows)'.dependencies]
+commkit = { path = "../commkit", version = "0.1.0" }
+commkit-link-can = { path = "../commkit-link-can", version = "0.1.0" }
+libloading = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
