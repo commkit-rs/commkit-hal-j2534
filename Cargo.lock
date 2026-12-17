@@ -22,14 +22,14 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "commkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fugit",
 ]
 
 [[package]]
 name = "commkit-hal-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "commkit",
  "commkit-link-uart",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "commkit-hal-j2534"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "commkit",
  "commkit-hal-desktop",
@@ -49,14 +49,14 @@ dependencies = [
 
 [[package]]
 name = "commkit-link-can"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "commkit",
 ]
 
 [[package]]
 name = "commkit-link-uart"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "commkit",
 ]

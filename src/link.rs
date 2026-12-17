@@ -29,8 +29,7 @@ pub struct CanLink {
     tracked: bool,
     next_handle: u32,
     received: VecDeque<CanFrame>,
-    filters: Option<Vec<CanFilter>>,
-    staged: Vec<CanFilter>,
+    filters: commkit_link_can::SoftwareFilters,
     load_error: Option<String>,
 }
 impl CanLink {
@@ -48,8 +47,7 @@ impl CanLink {
             tracked: false,
             next_handle: 1,
             received: VecDeque::new(),
-            filters: None,
-            staged: vec![],
+            filters: Default::default(),
             load_error: None,
         }
     }
@@ -93,9 +91,7 @@ impl CanLink {
             };
             match event {
                 Event::Frame(f) => {
-                    if let Some(filters) = &self.filters
-                        && !accepts(filters, &f)
-                    {
+                    if !self.filters.accepts(f.id) {
                         continue;
                     }
                     if self.received.len() == RX_CAPACITY {
@@ -283,28 +279,19 @@ impl CanRxQueues for CanLink {
     }
 }
 
-fn accepts(filters: &[CanFilter], frame: &CanFrame) -> bool {
-    filters.iter().any(|filter| filter.matches(frame.id))
-}
 impl CanFilterBackend for CanLink {
     fn begin(&mut self) {
-        self.staged.clear()
+        self.filters.begin();
     }
     fn add(&mut self, f: CanFilter) -> std::result::Result<(), CanFilterError> {
-        if !f.is_valid() {
-            return Err(CanFilterError::InvalidFilter);
-        }
-        self.staged.push(f);
-        Ok(())
+        self.filters.add(f)
     }
     fn commit(&mut self) -> std::result::Result<(), CanFilterError> {
-        let active = self.filters.get_or_insert_default();
-        std::mem::swap(active, &mut self.staged);
-        self.staged.clear();
-        self.received.retain(|f| accepts(active, f));
+        self.filters.commit()?;
+        self.received.retain(|f| self.filters.accepts(f.id));
         Ok(())
     }
     fn abort(&mut self) {
-        self.staged.clear()
+        self.filters.abort();
     }
 }
